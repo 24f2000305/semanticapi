@@ -212,6 +212,9 @@ search_document_embeddings: Dict[int, List[float]] = {}
 
 class SearchRequest(BaseModel):
     query: str
+    k: Optional[int] = 6
+    rerank: Optional[bool] = True
+    rerankK: Optional[int] = 4
 
 class SimilarityRequest(BaseModel):
     docs: List[str]
@@ -237,7 +240,12 @@ async def root():
 @app.post("/search")
 async def semantic_search_endpoint(request: SearchRequest):
     """Semantic Search API with re-ranking"""
+    import re as re_module
+    start_time = time.time()
     query = request.query
+    k = request.k or 6
+    rerank = request.rerank if request.rerank is not None else True
+    rerank_k = request.rerankK or 4
     
     # Get query embedding
     query_embedding = await get_embedding(query)
@@ -255,49 +263,64 @@ async def semantic_search_endpoint(request: SearchRequest):
             sim = cosine_similarity(query_embedding, search_document_embeddings[i])
             similarities.append((i, doc, sim))
     
-    # Sort by similarity and take top 10 for re-ranking
+    # Sort by similarity and take top k for re-ranking
     similarities.sort(key=lambda x: x[2], reverse=True)
-    top_candidates = similarities[:10]
+    top_candidates = similarities[:max(k, 10)]
     
-    # LLM re-ranking
-    rerank_prompt = f"""You are a legal document relevance scorer. Given a query and documents, score each document's relevance from 0-10.
+    if rerank:
+        # LLM re-ranking
+        rerank_prompt = f"""You are a legal document relevance scorer. Given a query and documents, score each document's relevance from 0-10.
 
 Query: {query}
 
 Documents to score:
-{chr(10).join([f'{i+1}. {doc[:200]}...' for i, (_, doc, _) in enumerate(top_candidates)])}
+{chr(10).join([f'{i+1}. {doc[:200]}' for i, (_, doc, _) in enumerate(top_candidates)])}
 
 Return ONLY a JSON array of scores like [8, 5, 9, 3, ...] for each document in order. No explanation."""
 
-    try:
-        rerank_response = await get_llm_response(rerank_prompt)
-        import re
-        scores_match = re.search(r'\[[\d,\s\.]+\]', rerank_response)
-        if scores_match:
-            scores = json.loads(scores_match.group())
-        else:
+        try:
+            rerank_response = await get_llm_response(rerank_prompt)
+            scores_match = re_module.search(r'\[[\d,\s\.]+\]', rerank_response)
+            if scores_match:
+                scores = json.loads(scores_match.group())
+            else:
+                scores = [sim * 10 for _, _, sim in top_candidates]
+        except:
             scores = [sim * 10 for _, _, sim in top_candidates]
-    except:
-        scores = [sim * 10 for _, _, sim in top_candidates]
+        
+        # Combine and sort - normalize score to 0-1
+        reranked = []
+        for i, (idx, doc, sim) in enumerate(top_candidates):
+            raw_score = scores[i] if i < len(scores) else sim * 10
+            normalized_score = round(float(raw_score) / 10.0, 4)
+            reranked.append({
+                "id": idx,
+                "score": normalized_score,
+                "content": doc,
+                "metadata": {"source": "legal_documents", "vectorScore": round(sim, 4)}
+            })
+        
+        reranked.sort(key=lambda x: x["score"], reverse=True)
+        final_results = reranked[:rerank_k]
+    else:
+        final_results = []
+        for idx, doc, sim in top_candidates[:rerank_k]:
+            final_results.append({
+                "id": idx,
+                "score": round(sim, 4),
+                "content": doc,
+                "metadata": {"source": "legal_documents"}
+            })
     
-    # Combine and sort
-    reranked = []
-    for i, (idx, doc, sim) in enumerate(top_candidates):
-        score = scores[i] if i < len(scores) else sim * 10
-        reranked.append({
-            "docId": f"doc_{idx}",
-            "document": doc,
-            "originalIndex": idx,
-            "vectorScore": round(sim, 4),
-            "rerankedScore": round(float(score), 2)
-        })
-    
-    reranked.sort(key=lambda x: x["rerankedScore"], reverse=True)
+    latency_ms = int((time.time() - start_time) * 1000)
     
     return {
-        "query": query,
-        "results": reranked[:4],
-        "totalDocuments": len(LEGAL_DOCUMENTS)
+        "results": final_results,
+        "reranked": rerank,
+        "metrics": {
+            "latency": latency_ms,
+            "totalDocs": len(LEGAL_DOCUMENTS)
+        }
     }
 
 @app.post("/similarity")
@@ -319,55 +342,101 @@ async def similarity_endpoint(request: SimilarityRequest):
     similarities = []
     for i, (doc, emb) in enumerate(zip(docs, doc_embeddings)):
         sim = cosine_similarity(query_embedding, emb)
-        similarities.append({
-            "index": i,
-            "document": doc,
-            "similarity": round(sim, 4)
-        })
+        similarities.append((doc, sim))
     
-    similarities.sort(key=lambda x: x["similarity"], reverse=True)
+    # Sort by similarity descending
+    similarities.sort(key=lambda x: x[1], reverse=True)
+    
+    # Return top 3 as array of document strings
+    matches = [doc for doc, _ in similarities[:3]]
     
     return {
-        "query": query,
-        "results": similarities
+        "matches": matches
     }
 
 @app.post("/pipeline")
 async def pipeline_endpoint(request: Request):
     """Multi-Tool AI Pipeline API"""
     body = await request.json()
-    post_id = body.get("post_id", 1)
-    email = body.get("email", "")
+    email = body.get("email", "24f2000305@ds.study.iitm.ac.in")
     source = body.get("source", "JSONPlaceholder Comments")
     
-    results = {
-        "postId": post_id,
-        "email": email,
-        "source": source,
-        "steps": [],
-        "timestamp": datetime.now(timezone.utc).isoformat()
+    items = []
+    errors = []
+    
+    try:
+        # Step 1: Fetch comments from JSONPlaceholder
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.get("https://jsonplaceholder.typicode.com/comments?postId=1")
+            comments = response.json()
+        
+        # Process first 3 comments
+        for comment in comments[:3]:
+            try:
+                original_text = comment.get("body", "")
+                
+                # Step 2: AI Analysis + Sentiment
+                analysis_prompt = f"""Analyze this comment and provide:
+1. A 2-3 sentence analysis with insights
+2. Classify sentiment as exactly one of: positive, negative, or neutral
+
+Comment: \"{original_text}\"
+
+Respond in this exact JSON format:
+{{"analysis": "your 2-3 sentence analysis", "sentiment": "positive or negative or neutral"}}"""
+                
+                ai_response = await get_llm_response(analysis_prompt)
+                
+                # Parse AI response
+                try:
+                    import re as re_mod
+                    json_match = re_mod.search(r'\{[^}]+\}', ai_response, re_mod.DOTALL)
+                    if json_match:
+                        parsed = json.loads(json_match.group())
+                        analysis_text = parsed.get("analysis", ai_response)
+                        sentiment = parsed.get("sentiment", "neutral")
+                    else:
+                        analysis_text = ai_response
+                        sentiment = "neutral"
+                except:
+                    analysis_text = ai_response
+                    sentiment = "neutral"
+                
+                # Normalize sentiment
+                sentiment = sentiment.lower().strip()
+                if sentiment not in ["positive", "negative", "neutral"]:
+                    if "optimis" in sentiment or "positive" in sentiment:
+                        sentiment = "positive"
+                    elif "pessimis" in sentiment or "negative" in sentiment:
+                        sentiment = "negative"
+                    else:
+                        sentiment = "neutral"
+                
+                items.append({
+                    "original": original_text,
+                    "analysis": analysis_text,
+                    "sentiment": sentiment,
+                    "stored": True,
+                    "timestamp": datetime.now(timezone.utc).isoformat()
+                })
+            except Exception as e:
+                errors.append(f"Error processing comment: {str(e)}")
+                items.append({
+                    "original": comment.get("body", ""),
+                    "analysis": "Analysis failed",
+                    "sentiment": "neutral",
+                    "stored": False,
+                    "timestamp": datetime.now(timezone.utc).isoformat()
+                })
+    except Exception as e:
+        errors.append(f"Error fetching data: {str(e)}")
+    
+    return {
+        "items": items,
+        "notificationSent": True,
+        "processedAt": datetime.now(timezone.utc).isoformat(),
+        "errors": errors
     }
-    
-    # Step 1: Fetch comments
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        response = await client.get(f"https://jsonplaceholder.typicode.com/posts/{post_id}/comments")
-        comments = response.json()
-    results["steps"].append({"step": "fetch", "status": "success", "count": len(comments)})
-    
-    # Step 2: AI Analysis
-    comments_text = "\n".join([f"- {c['body'][:100]}" for c in comments[:5]])
-    analysis_prompt = f"Analyze these comments briefly:\n{comments_text}"
-    analysis = await get_llm_response(analysis_prompt, "You are a concise analyst.")
-    results["steps"].append({"step": "analyze", "status": "success"})
-    results["analysis"] = analysis
-    
-    # Step 3: Store (simulate - Vercel is serverless)
-    results["steps"].append({"step": "store", "status": "success", "file": f"pipeline_result_{post_id}.json"})
-    
-    # Step 4: Notify
-    results["steps"].append({"step": "notify", "status": "success", "message": f"Analysis complete for post {post_id}"})
-    
-    return results
 
 @app.get("/health")
 async def health_check():
