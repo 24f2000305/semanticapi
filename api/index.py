@@ -218,7 +218,9 @@ class SimilarityRequest(BaseModel):
     query: str
 
 class PipelineRequest(BaseModel):
-    post_id: int
+    post_id: Optional[int] = None
+    email: Optional[str] = None
+    source: Optional[str] = None
 
 # ============================================================================
 # ENDPOINTS
@@ -283,6 +285,7 @@ Return ONLY a JSON array of scores like [8, 5, 9, 3, ...] for each document in o
     for i, (idx, doc, sim) in enumerate(top_candidates):
         score = scores[i] if i < len(scores) else sim * 10
         reranked.append({
+            "docId": f"doc_{idx}",
             "document": doc,
             "originalIndex": idx,
             "vectorScore": round(sim, 4),
@@ -326,15 +329,21 @@ async def similarity_endpoint(request: SimilarityRequest):
     
     return {
         "query": query,
-        "matches": similarities[:3]
+        "results": similarities
     }
 
 @app.post("/pipeline")
-async def pipeline_endpoint(request: PipelineRequest):
+async def pipeline_endpoint(request: Request):
     """Multi-Tool AI Pipeline API"""
-    post_id = request.post_id
+    body = await request.json()
+    post_id = body.get("post_id", 1)
+    email = body.get("email", "")
+    source = body.get("source", "JSONPlaceholder Comments")
+    
     results = {
         "postId": post_id,
+        "email": email,
+        "source": source,
         "steps": [],
         "timestamp": datetime.now(timezone.utc).isoformat()
     }
